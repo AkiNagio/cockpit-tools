@@ -5,6 +5,12 @@ use serde_json::Value;
 pub(super) fn is_host_result(item: &Value) -> bool {
     item["type"] == "function_call_output"
         && match (item["namespace"].as_str(), item["name"].as_str()) {
+            // MCP Apps publish client state without a preceding model call.
+            // Preserve the original records and keep ordinary call IDs paired.
+            (Some("agent"), Some("mcp_app_context" | "mcp_app_sessions" | "mcp_app_state")) => {
+                item["output"].is_string()
+                    && item.get("call_id").is_none_or(|id| id.as_str() == Some(""))
+            }
             (Some("codex_app" | "codex_tui"), Some("create_thread" | "send_message_to_thread")) => {
                 true
             }
@@ -84,6 +90,39 @@ pub(super) fn is_standalone(item: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn standalone_mcp_app_snapshots_keep_real_calls_paired() {
+        use super::super::responses_custom_results::replayable;
+        for name in ["mcp_app_context", "mcp_app_sessions", "mcp_app_state"] {
+            let state = json!({
+                "type": "function_call_output", "namespace": "agent",
+                "name": name, "output": "{}"
+            });
+            assert!(is_standalone(&state));
+            assert!(replayable(&[
+                json!({"type":"function_call","call_id":"a","name":"probe","arguments":"{}"}),
+                state.clone(),
+                json!({"type":"function_call_output","call_id":"a","output":"ok"})
+            ]));
+            let mut empty = state.clone();
+            empty["call_id"] = json!("");
+            assert!(is_standalone(&empty));
+            for (key, value) in [
+                ("namespace", json!("other")),
+                ("name", json!("mcp_app_unknown")),
+                ("call_id", json!("orphan")),
+                ("call_id", Value::Null),
+                ("type", json!("custom_tool_call_output")),
+                ("output", Value::Null),
+            ] {
+                let mut wrong = state.clone();
+                wrong[key] = value;
+                assert!(!is_standalone(&wrong));
+                assert!(!replayable(&[wrong]));
+            }
+        }
+    }
 
     fn heartbeat() -> Value {
         json!({
