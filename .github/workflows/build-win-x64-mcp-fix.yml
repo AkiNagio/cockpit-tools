@@ -1,0 +1,91 @@
+name: "Build Windows x64 (MCP App Fix)"
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - "build/win-x64-v1.6.9-mcp-fix"
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-win-x64:
+    name: "Windows x64 Test & Build"
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v4
+
+      - name: "Rust setup"
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: "Host build cache"
+        uses: ./.github/actions/host-build-cache
+        with:
+          target: windows
+
+      - name: "Node.js setup"
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: "Install frontend dependencies"
+        run: npm ci --prefer-offline --no-audit --no-fund
+
+      - name: "Sync versions & build frontend"
+        run: |
+          npm run sync-version
+          npm exec -- vite build
+
+      - name: "Run Rust unit tests for MCP App host results & rebuild pairing"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --package cockpit-tools --lib -- responses_host_results --nocapture
+          cargo test --locked --package cockpit-tools --lib -- responses_custom_results --nocapture
+          cargo test --locked --package cockpit-tools --lib -- identity_rebuild --nocapture
+
+      - name: "Build Windows x64 NSIS & executable (unsigned local build)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e "require('fs').writeFileSync('src-tauri/tauri.win-patch.conf.json', JSON.stringify({build:{beforeBuildCommand:'node scripts/prepare-tauri.cjs'},bundle:{createUpdaterArtifacts:false}}, null, 2))"
+          node scripts/tauri.cjs build --ci --target x86_64-pc-windows-msvc --bundles nsis --config src-tauri/tauri.win-patch.conf.json
+
+      - name: "Verify Windows runtime imports"
+        shell: pwsh
+        run: |
+          $release = "target/x86_64-pc-windows-msvc/release"
+          ./scripts/release/verify-windows-runtime.ps1 -Executable "$release/cockpit-tools.exe","$release/cockpit-cli.exe"
+
+      - name: "Build Windows portable archive"
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(node -e "console.log(require('./package.json').version)")"
+          node scripts/release/build_windows_portable.cjs \
+            --version "${VERSION}-mcpfix" \
+            --release-dir "target/x86_64-pc-windows-msvc/release" \
+            --output-dir "portable-assets"
+
+      - name: "Collect output artifacts"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out-artifacts
+          cp target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe out-artifacts/
+          cp portable-assets/* out-artifacts/
+          ls -lh out-artifacts/
+
+      - name: "Upload Windows x64 artifact"
+        uses: actions/upload-artifact@v4
+        with:
+          name: cockpit-tools-win-x64-v1.6.9-mcp-fix
+          retention-days: 14
+          if-no-files-found: error
+          path: out-artifacts/
