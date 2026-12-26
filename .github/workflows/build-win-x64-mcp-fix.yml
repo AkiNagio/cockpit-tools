@@ -8,12 +8,61 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
 
 jobs:
+  test-rust-linux:
+    name: "Linux Rust Unit Tests (MCP App Fix)"
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - name: "Checkout"
+        uses: actions/checkout@v4
+
+      - name: "Install Linux deps"
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+            libssl-dev libnm-dev patchelf
+
+      - name: "Rust setup"
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: "Node.js setup & build frontend"
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "npm"
+
+      - name: "Build frontend dist"
+        run: |
+          npm ci --prefer-offline --no-audit --no-fund
+          npm run sync-version
+          npm exec -- vite build
+
+      - name: "Run MCP App host results & rebuild tests"
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --package cockpit-tools --lib -- responses_host_results --nocapture --test-threads=2 | tee test_host.log
+          cargo test --locked --package cockpit-tools --lib -- responses_custom_results --nocapture --test-threads=2 | tee test_custom.log
+          cargo test --locked --package cockpit-tools --lib -- identity::rebuild --nocapture --test-threads=2 | tee test_rebuild.log
+          {
+            echo "### Rust Unit Tests (Linux)"
+            echo '```'
+            tail -n 30 test_host.log
+            tail -n 20 test_custom.log
+            tail -n 20 test_rebuild.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   build-win-x64:
-    name: "Windows x64 Test & Build"
+    name: "Windows x64 Release & Portable Build"
     runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: write
     steps:
       - name: "Checkout"
         uses: actions/checkout@v4
@@ -41,14 +90,6 @@ jobs:
         run: |
           npm run sync-version
           npm exec -- vite build
-
-      - name: "Run Rust unit tests for MCP App host results & rebuild pairing"
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo test --locked --package cockpit-tools --lib -- responses_host_results --nocapture
-          cargo test --locked --package cockpit-tools --lib -- responses_custom_results --nocapture
-          cargo test --locked --package cockpit-tools --lib -- identity_rebuild --nocapture
 
       - name: "Build Windows x64 NSIS & executable (unsigned local build)"
         shell: bash
@@ -89,3 +130,20 @@ jobs:
           retention-days: 14
           if-no-files-found: error
           path: out-artifacts/
+
+      - name: "Publish prerelease on fork for direct download"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="v1.6.9-mcpfix"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" out-artifacts/* --clobber
+          else
+            gh release create "$TAG" out-artifacts/* \
+              --prerelease \
+              --target "build/win-x64-v1.6.9-mcp-fix" \
+              --title "Cockpit Tools v1.6.9 (MCP App Host-Results Fix)" \
+              --notes "Personal patched build adding standalone recognition for agent/mcp_app_context, mcp_app_sessions, and mcp_app_state."
+          fi
